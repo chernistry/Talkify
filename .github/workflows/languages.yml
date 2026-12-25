@@ -1,20 +1,20 @@
-name: Speech languages
+name: Audio SDK inventory
 
 on:
   push:
-    branches: ['probe/**']
+    branches: ['probe/audio-sdk-coverage']
 
 permissions:
   contents: read
 
 jobs:
-  languages:
+  declarations:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, xcode-27, macos-15-intel, macos-26-intel]
+        os: [macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: bash run.sh
+      - run: bash compile.sh
