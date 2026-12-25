@@ -44,11 +44,9 @@ func bufferDeclarations(sample: CMSampleBuffer, buffer: AVAudioPCMBuffer,
     if let description = CMSampleBufferGetFormatDescription(sample) {
         if let stream = CMAudioFormatDescriptionGetStreamBasicDescription(description) {
             _ = AVAudioFormat(streamDescription: stream)
-            var layoutSize = 0
-            if let rawLayout = CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: &layoutSize) {
-                let layout = AVAudioChannelLayout(layout: rawLayout)
-                _ = AVAudioFormat(streamDescription: stream, channelLayout: layout)
-            }
+            let layout = CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: nil)
+                .map { AVAudioChannelLayout(layout: $0) }
+            _ = AVAudioFormat(streamDescription: stream, channelLayout: layout)
         }
     }
     _ = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)
@@ -61,12 +59,14 @@ func bufferDeclarations(sample: CMSampleBuffer, buffer: AVAudioPCMBuffer,
     _ = CMClockGetTime(host)
     _ = CMClockMakeHostTimeFromSystemUnits(0)
     if let source = session.synchronizationClock {
-        _ = CMSyncConvertTime(timestamp, from: source, to: host)
+        _ = source.convertTime(timestamp, to: host)
     }
     _ = timestamp.isNumeric
     _ = timestamp.seconds
     _ = CMTimeGetSeconds(timestamp)
     _ = CMTimeRangeGetEnd(range)
+    _ = CMTimeConvertScale(timestamp, timescale: 16_000, method: .roundTowardZero)
+    _ = CMTimeConvertScale(timestamp, timescale: 16_000, method: .roundHalfAwayFromZero)
 }
 
 func converterDeclarations(converter: AVAudioConverter, input: AVAudioPCMBuffer,
@@ -119,15 +119,15 @@ func halDeclarations(device: AudioObjectID, input: UnsafePointer<AudioBufferList
     let listener: AudioObjectPropertyListenerBlock = { _, _ in }
     _ = AudioObjectAddPropertyListenerBlock(device, &address, queue, listener)
     _ = AudioObjectRemovePropertyListenerBlock(device, &address, queue, listener)
-    _ = UnsafeAudioBufferListPointer(input)
+    _ = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
     _ = timestamp.pointee.mFlags.contains(.hostTimeValid)
     let io: AudioDeviceIOBlock = { _, inputData, inputTime, _, _ in
-        _ = UnsafeAudioBufferListPointer(inputData)
+        _ = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
         _ = inputTime.pointee.mFlags.contains(.hostTimeValid)
     }
     var identifier: AudioDeviceIOProcID?
     _ = AudioDeviceCreateIOProcIDWithBlock(&identifier, device, queue, io)
-    let statuses: [OSStatus] = [kAudioHardwareNotPermittedError,
+    let statuses: [OSStatus] = [kAudioDevicePermissionsError,
                                kAudioHardwareNotRunningError, kAudioHardwareBadObjectError]
     _ = statuses
 }
@@ -174,23 +174,25 @@ func analyzerDeclarations(locale: Locale, buffer: AVAudioPCMBuffer) async throws
     let speech = SpeechTranscriber(locale: locale,
         transcriptionOptions: speechPreset.transcriptionOptions,
         reportingOptions: speechPreset.reportingOptions,
-        attributeOptions: speechPreset.attributeOptions)
+        attributeOptions: speechPreset.attributeOptions.union([.audioTimeRange]))
     let dictationPreset = DictationTranscriber.Preset.progressiveLongDictation
     let dictation = DictationTranscriber(locale: locale,
         contentHints: dictationPreset.contentHints,
         transcriptionOptions: dictationPreset.transcriptionOptions,
         reportingOptions: dictationPreset.reportingOptions,
-        attributeOptions: dictationPreset.attributeOptions)
+        attributeOptions: dictationPreset.attributeOptions.union([.audioTimeRange]))
     let modules: [any SpeechModule] = [speech, dictation]
     let analyzer = SpeechAnalyzer(modules: modules)
     _ = AnalyzerInput(buffer: buffer, bufferStartTime: nil)
     try await analyzer.start(inputSequence: ExampleInputSequence())
     for try await result in speech.results {
-        _ = result.resultsFinalizationTime
+        let generic: any SpeechModuleResult = result
+        _ = generic.resultsFinalizationTime
         for run in result.text.runs { _ = run.audioTimeRange }
     }
     for try await result in dictation.results {
-        _ = result.resultsFinalizationTime
+        let generic: any SpeechModuleResult = result
+        _ = generic.resultsFinalizationTime
         for run in result.text.runs { _ = run.audioTimeRange }
     }
     switch await AssetInventory.status(forModules: modules) {
