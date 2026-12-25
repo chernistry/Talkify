@@ -38,6 +38,28 @@ actor SpeechRecognitionService {
     var completedText: String {
       finalizedText + volatileText
     }
+
+    static func words<Results: AsyncSequence & Sendable>(
+      in results: Results,
+      report: @Sendable (Update) -> Void,
+      read: @Sendable (Results.Element) -> (String, Bool)
+    ) async throws -> String {
+      var accumulator = Self()
+      do {
+        for try await result in results {
+          let (text, isFinal) = read(result)
+          report(accumulator.receive(text, isFinal: isFinal))
+        }
+      } catch {
+        // Speech can report CancellationError when analysis ends early.
+        // Only cancellation of this task means the caller discarded the words.
+        guard !Task.isCancelled,
+              !accumulator.completedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw error }
+      }
+      try Task.checkCancellation()
+      return accumulator.completedText
+    }
   }
 
   enum RecognitionError: LocalizedError, Sendable {
@@ -264,14 +286,9 @@ actor SpeechRecognitionService {
     )
 
     let resultTask = Task { () throws -> String in
-      var accumulator = ResultAccumulator()
-
-      for try await result in prepared.transcriber.results {
-        let text = String(result.text.characters)
-        updateHandler(accumulator.receive(text, isFinal: result.isFinal))
+      try await ResultAccumulator.words(in: prepared.transcriber.results, report: updateHandler) {
+        (String($0.text.characters), $0.isFinal)
       }
-
-      return accumulator.completedText
     }
 
     activeSession = ActiveSession(
@@ -307,17 +324,26 @@ actor SpeechRecognitionService {
     activeSession = nil
     feedTarget.withLock { $0 = nil }
     session.continuation.finish()
+    defer { prewarmAfterSession(locale: session.prepared.locale) }
 
     do {
       try await session.prepared.analyzer.finalizeAndFinishThroughEndOfInput()
-      let text = try await session.resultTask.value
-      prewarmAfterSession(locale: session.prepared.locale)
-      return text
     } catch {
-      session.resultTask.cancel()
-      prewarmAfterSession(locale: session.prepared.locale)
-      throw error
+      // End the result stream so the reader can return what was published.
+      await session.prepared.analyzer.cancelAndFinishNow()
+      guard !Task.isCancelled, !session.resultTask.isCancelled,
+            let text = try? await session.resultTask.value,
+            !Task.isCancelled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else {
+        session.resultTask.cancel()
+        throw error
+      }
+      return text
     }
+
+    let text = try await session.resultTask.value
+    try Task.checkCancellation()
+    return text
   }
 
   func cancel() async {
