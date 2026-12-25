@@ -1,0 +1,37 @@
+name: Talkify faults native probe
+on:
+  push:
+    branches: ['probe/faults-dfb1891']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify Talkify source and host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = dfb1891b9c5bde090b3bca99b3fa8c66707b5ea6
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/faults-probe.yml
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swift --version
+      - name: Resolve pinned project packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project Talkify.xcodeproj -scheme Talkify -onlyUsePackageVersionsFromResolvedFile
+      - name: Build and test Talkify
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild test -project Talkify.xcodeproj -scheme Talkify -configuration Debug \
+            -destination 'platform=macOS' -disableAutomaticPackageResolution \
+            -resultBundlePath "$RUNNER_TEMP/TalkifyTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            2>&1 | tee "$RUNNER_TEMP/TalkifyTests.log"
