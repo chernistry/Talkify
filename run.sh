@@ -19,11 +19,11 @@ if (( sdk_major >= 26 )); then flags+=(-D HAS_SPEECH_ANALYZER_SDK); fi
 if (( sdk_major >= 27 )); then flags+=(-D HAS_MACOS_27_SDK); fi
 printf '## Compile-only API inventory, deployment target arm64 macOS 15\n'
 printf 'SDK gates: %s\n' "${flags[*]:-none}"
-swiftc -typecheck -target arm64-apple-macos15.0 "${flags[@]}" api-compile.swift capture-compile.swift
+swiftc -typecheck -swift-version 5 -warnings-as-errors -target arm64-apple-macos15.0 "${flags[@]}" api-compile.swift capture-compile.swift
 printf 'API inventory typecheck passed for enabled SDK gates\n'
 if [[ $(uname -m) == x86_64 ]]; then
   printf '## Native Intel API typecheck, deployment target macOS 15\n'
-  swiftc -typecheck -target x86_64-apple-macos15.0 "${flags[@]}" api-compile.swift capture-compile.swift
+  swiftc -typecheck -swift-version 5 -warnings-as-errors -target x86_64-apple-macos15.0 "${flags[@]}" api-compile.swift capture-compile.swift
 fi
 printf '## Voices\n'
 say -v '?' | grep -E 'ru_RU|he_IL|en_US|de_DE' | cut -c1-60 || true
