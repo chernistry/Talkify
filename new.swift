@@ -16,11 +16,13 @@ import Speech
     say("DictationTranscriber installed \(names(await DictationTranscriber.installedLocales))")
     say("reservations at most \(AssetInventory.maximumReservedLocales), now \(names(await AssetInventory.reservedLocales))")
     say("speech authorization \(SFSpeechRecognizer.authorizationStatus().rawValue) (0 = nobody asked)")
+    var failed = false
     for word in CommandLine.arguments.dropFirst() {
       let parts = word.split(separator: "=", maxSplits: 1).map(String.init)
-      do { try await hear(parts[0], URL(fileURLWithPath: parts[1])) } catch { say("\(parts[0]): FAILED \(error)") }
+      do { try await hear(parts[0], URL(fileURLWithPath: parts[1])) } catch { failed = true; say("\(parts[0]): FAILED \(error)") }
     }
     say("speech authorization at the end \(SFSpeechRecognizer.authorizationStatus().rawValue)")
+    if failed { exit(1) }
   }
 
   static func hear(_ language: String, _ file: URL) async throws {

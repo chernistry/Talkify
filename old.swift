@@ -12,4 +12,4 @@ for name in all {
   if one.supportsOnDeviceRecognition { here.append(name) } else { away.append(name) }
 }
 print("on the device (\(here.count)) \(here.joined(separator: " "))")
-print("only over the network, or not downloaded (\(away.count)) \(away.joined(separator: " "))")
+print("on-device support false (reason unspecified) (\(away.count)) \(away.joined(separator: " "))")
