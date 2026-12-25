@@ -1679,6 +1679,46 @@ struct DirectDictationControllerTests {
     controller.stop()
   }
 
+  @Test func interruptedCaptureDeliversTheWordsBeforeShowingTheFailure() async {
+    let recorder = Recorder()
+    let prewarmed = OSAllocatedUnfairLock(initialState: false)
+    let fake = FakeRecognizer()
+    let capture = fake.capture(buffers: 3)
+    let failure = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+    let recognition = RecognizerFeed(recognizer: fake) { format, feed, reportFailure, level in
+      failure.withLock { $0 = reportFailure }
+      return try capture(format, feed, reportFailure, level)
+    }
+    let history = OSAllocatedUnfairLock<[HistoryEntry]>(initialState: [])
+    let settings = AppSettings(defaults: freshDefaults())
+    settings.dictationHistoryEnabled = true
+    let controller = makeController(
+      settings: settings,
+      dependencies: makeDependencies(
+        recorder: recorder, prewarmed: prewarmed, historyEntries: history, recognition: recognition
+      )
+    )
+    await prepare(controller, prewarmed: prewarmed)
+
+    controller.toggleFromMenu()
+    await waitUntil("Session never reached recording with a draft") {
+      controller.sessionStateForTesting == .recording(.latched)
+        && recorder.count(of: "showLiveText") == 1
+    }
+    failure.withLock { $0 }?("capture interrupted")
+    await waitUntil("The interruption was never shown") {
+      recorder.messages.contains("capture interrupted")
+    }
+
+    #expect(controller.sessionStateForTesting == .idle)
+    #expect(recorder.insertedTexts == ["heard 480 frames"])
+    #expect(history.withLock { $0 }.map(\.text) == ["heard 480 frames"])
+    #expect(Array(fake.entries.suffix(2)) == ["stopCapture", "finish"])
+    #expect(recorder.events.filter { ["insertText", "showMessage"].contains($0) }
+      == ["insertText", "showMessage"])
+    controller.stop()
+  }
+
   /// Whisper's wordless "heard speech" keeps the session going without
   /// drawing an empty draft, and the words still land at the finish.
   @Test func speechHeardWithoutWordsDrawsNoDraft() async {

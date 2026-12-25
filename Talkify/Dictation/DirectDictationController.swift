@@ -35,6 +35,8 @@ final class DirectDictationController {
   private var permissionTask: Task<Void, Never>?
   private var permissionWatchTask: Task<Void, Never>?
   private var sessionStartTask: Task<Void, Never>?
+  /// Capture and recognition callbacks can reach the main actor after their session ended.
+  private var recognitionID: UUID?
   /// The finish in flight, carrying the session's last words to insertion.
   /// Tracked so teardown can wait for it instead of racing it.
   private var finishTask: Task<Void, Never>?
@@ -323,6 +325,7 @@ final class DirectDictationController {
     permissionTask?.cancel()
     permissionWatchTask?.cancel()
     sessionStartTask?.cancel()
+    recognitionID = nil
     // The finish is deliberately not cancelled: it holds the user's last
     // words, and termination has already given it its window through
     // waitForFinish.
@@ -521,20 +524,28 @@ final class DirectDictationController {
     return sessionShapingChoice?.name ?? "None"
   }
 
-  private func perform(_ effects: [DictationSessionMachine.Effect]) {
+  private func perform(
+    _ effects: [DictationSessionMachine.Effect],
+    interruptionMessage: String? = nil
+  ) {
     for effect in effects {
-      perform(effect)
+      perform(effect, interruptionMessage: interruptionMessage)
     }
   }
 
-  private func perform(_ effect: DictationSessionMachine.Effect) {
+  private func perform(
+    _ effect: DictationSessionMachine.Effect,
+    interruptionMessage: String? = nil
+  ) {
     switch effect {
     case .checkAndBegin:
       checkAndBegin()
     case .beginRecognition:
       beginRecognition()
     case let .finishRecognition(speakingDuration):
-      finishRecognition(speakingDuration: speakingDuration)
+      finishRecognition(
+        speakingDuration: speakingDuration, interruptionMessage: interruptionMessage
+      )
     case .cancelRecognition:
       Task { [weak self] in
         guard let self else { return }
@@ -585,6 +596,7 @@ final class DirectDictationController {
         ducking.restore()
         activity.release()
         focusedTarget = nil
+        recognitionID = nil
         sessionStartTask = nil
         currentSessionSettings = nil
       }
@@ -650,13 +662,15 @@ final class DirectDictationController {
   private func beginRecognition() {
     guard let locale = locale(for: activeSlot) else {
       AppLog.session.error("no locale resolved for the trigger; refusing to begin")
-      fail(message: "Preparing speech…", wasCancelled: false)
+      fail(message: "Preparing speech…")
       return
     }
     AppLog.session.info(
       "session began on \(String(describing: self.activeSlot), privacy: .public) in \(locale.identifier, privacy: .public)"
     )
 
+    let id = UUID()
+    recognitionID = id
     sessionStartTask = Task { [weak self] in
       guard let self else { return }
       do {
@@ -664,20 +678,24 @@ final class DirectDictationController {
           locale,
           { [weak self] update in
             Task { @MainActor [weak self] in
-              self?.receive(update)
+              guard let self, recognitionID == id else { return }
+              receive(update)
             }
           },
           { [weak self] message in
             Task { @MainActor [weak self] in
-              self?.fail(message: message, wasCancelled: false)
+              guard let self, recognitionID == id else { return }
+              fail(message: message, action: .captureInterrupted(now: .now))
             }
           },
           { [weak self] level in
             Task { @MainActor [weak self] in
-              self?.dependencies.showAudioLevel(level)
+              guard let self, recognitionID == id else { return }
+              dependencies.showAudioLevel(level)
             }
           }
         )
+        guard recognitionID == id else { return }
         guard !Task.isCancelled else {
           await dependencies.cancelRecognition()
           send(.sessionEnded)
@@ -686,11 +704,12 @@ final class DirectDictationController {
         sessionStartTask = nil
         send(.recognitionStarted(now: .now))
       } catch {
+        guard recognitionID == id else { return }
         sessionStartTask = nil
         if Task.isCancelled {
           send(.recognitionFailed(wasCancelled: true))
         } else {
-          fail(message: error.localizedDescription, wasCancelled: false)
+          fail(message: error.localizedDescription)
         }
       }
     }
@@ -756,7 +775,9 @@ final class DirectDictationController {
   /// Finishes recognition and routes the insertion outcome to its terminal UI.
   ///
   /// - Parameter speakingDuration: The completed session's measured speech time.
-  private func finishRecognition(speakingDuration: TimeInterval) {
+  private func finishRecognition(
+    speakingDuration: TimeInterval, interruptionMessage: String?
+  ) {
     // The cycled pick at the moment the session ended is what shapes, not
     // the snapshot's stored selection. Read before the task so the next
     // session's seeding cannot race the finish still in flight.
@@ -766,6 +787,11 @@ final class DirectDictationController {
       defer { finishTask = nil }
       do {
         let spoken = try await dependencies.finishRecognition()
+        if let interruptionMessage, spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          send(.sessionEnded)
+          dependencies.showMessage(interruptionMessage, nil)
+          return
+        }
         // A session about to shape keeps the HUD up saying so; every other
         // session dismisses here exactly as before.
         let willShape = chosenPrompt != nil && !spoken.isEmpty
@@ -833,6 +859,9 @@ final class DirectDictationController {
         case .inserted, .copiedToClipboard:
           dependencies.playPasteSound()
           send(.sessionEnded)
+          if let interruptionMessage {
+            dependencies.showMessage(interruptionMessage, nil)
+          }
           // The words that were spoken, not the words inserted. Speaking
           // duration is measured on the source side, so counting a
           // translation's words against it would divide one language's count
@@ -847,7 +876,7 @@ final class DirectDictationController {
         AppLog.delivery.error(
           "session failed: \(error.localizedDescription, privacy: .public)"
         )
-        fail(message: error.localizedDescription, wasCancelled: false)
+        fail(message: interruptionMessage ?? error.localizedDescription)
       }
       finishTask = nil
     }
@@ -855,8 +884,11 @@ final class DirectDictationController {
 
   /// A failure path always ends with the message shown after the reset —
   /// the machine handles the transition, the controller the message.
-  private func fail(message: String, wasCancelled: Bool) {
-    let effects = machine.reduce(.recognitionFailed(wasCancelled: wasCancelled))
+  private func fail(
+    message: String,
+    action: DictationSessionMachine.Action = .recognitionFailed(wasCancelled: false)
+  ) {
+    let effects = machine.reduce(action)
     // The reduce above bypasses send(), so the capture rule re-derives here:
     // a failure must not leave the arrows swallowed.
     updateShapingCycleCapture()
@@ -874,7 +906,7 @@ final class DirectDictationController {
         dependencies.showMessage(message, nil)
       }
     } else {
-      perform(effects)
+      perform(effects, interruptionMessage: message)
     }
   }
 

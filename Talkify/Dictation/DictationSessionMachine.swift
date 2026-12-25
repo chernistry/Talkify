@@ -41,7 +41,9 @@ struct DictationSessionMachine {
     case beginApproved
     case beginRejected
     case recognitionStarted(now: ContinuousClock.Instant)
-    /// Recognition failed while starting, finishing, or mid-session.
+    /// The microphone stopped accepting audio while the recognizer may still have words.
+    case captureInterrupted(now: ContinuousClock.Instant)
+    /// Recognition failed while starting or finishing.
     /// `wasCancelled` covers the torn-down start task.
     case recognitionFailed(wasCancelled: Bool)
     case updateReceived(hasVisibleText: Bool)
@@ -108,6 +110,15 @@ struct DictationSessionMachine {
       return []
     case let .recognitionStarted(now):
       return recognitionStarted(now: now)
+    case let .captureInterrupted(now):
+      switch state {
+      case .recording where hasSpeech:
+        return finish(now: now)
+      case .starting, .recording:
+        return recognitionFailed(wasCancelled: false)
+      case .idle, .finishing, .cancelling:
+        return []
+      }
     case let .recognitionFailed(wasCancelled):
       return recognitionFailed(wasCancelled: wasCancelled)
     case let .updateReceived(hasVisibleText):

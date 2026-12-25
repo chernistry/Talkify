@@ -207,6 +207,42 @@ struct DictationSessionMachineTests {
     #expect(machine.state == .cancelling)
   }
 
+  @Test(arguments: [false, true])
+  func captureInterruptionFinishesWhenTheRecognizerHeardSpeech(wordless: Bool) {
+    var machine = recordingMachine()
+    _ = machine.reduce(wordless ? .speechHeard : .updateReceived(hasVisibleText: true))
+    let effects = machine.reduce(.captureInterrupted(now: t0.advanced(by: .seconds(1))))
+    #expect(effects == [
+      .stopNoSpeechTimer,
+      .setEscapeCapture(false),
+      .showFinalizing,
+      .finishRecognition(speakingDuration: 0.7),
+    ])
+    #expect(machine.state == .finishing)
+  }
+
+  @Test func captureInterruptionWhileSilentCancels() {
+    var machine = recordingMachine()
+    let effects = machine.reduce(.captureInterrupted(now: t0.advanced(by: .seconds(1))))
+    #expect(effects.contains(.cancelRecognition))
+    #expect(machine.state == .cancelling)
+  }
+
+  @Test func captureInterruptionDoesNotRestartAFinishOrCancel() {
+    let now = t0.advanced(by: .seconds(1))
+    var finishing = recordingMachine(latched: true)
+    _ = finishing.reduce(.updateReceived(hasVisibleText: true))
+    _ = finishing.reduce(.menuToggled(now: now))
+    #expect(finishing.reduce(.captureInterrupted(now: now)).isEmpty)
+    #expect(finishing.state == .finishing)
+
+    var cancelling = recordingMachine()
+    _ = cancelling.reduce(.speechHeard)
+    _ = cancelling.reduce(.escapePressed)
+    #expect(cancelling.reduce(.captureInterrupted(now: now)).isEmpty)
+    #expect(cancelling.state == .cancelling)
+  }
+
   @Test func sessionEndedResetsEverything() {
     var machine = recordingMachine()
     _ = machine.reduce(.updateReceived(hasVisibleText: true))
