@@ -517,6 +517,54 @@ struct DirectDictationControllerTests {
     controller.stop()
   }
 
+  @Test func stopLetsAnOldStartReturnBeforePreparingForTheNextSession() async {
+    let recorder = Recorder()
+    let prewarmed = OSAllocatedUnfairLock(initialState: false)
+    let starts = OSAllocatedUnfairLock(initialState: 0)
+    let startGate = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+    let order = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let controller = makeController(
+      dependencies: makeDependencies(
+        recorder: recorder,
+        prewarmed: prewarmed,
+        startRecognitionBody: { _ in
+          let count = starts.withLock { count in
+            count += 1
+            return count
+          }
+          guard count == 1 else { return }
+          await withCheckedContinuation { continuation in
+            startGate.withLock { $0 = continuation }
+          }
+          order.withLock { $0.append("start returned") }
+        },
+        shutDownRecognition: { order.withLock { $0.append("shut down") } }
+      )
+    )
+    await prepare(controller, prewarmed: prewarmed)
+    controller.toggleFromMenu()
+    await waitUntil("The old start never entered") { startGate.withLock { $0 != nil } }
+
+    controller.stop()
+    #expect(controller.sessionStateForTesting == .idle)
+    prewarmed.withLock { $0 = false }
+    controller.applyLanguages()
+    startGate.withLock { $0 }?.resume()
+    await waitUntil("Preparation did not finish again") {
+      prewarmed.withLock { $0 } && controller.isPreparedForTesting
+    }
+    #expect(order.withLock { $0 } == ["start returned", "shut down"])
+
+    controller.toggleFromMenu()
+    await waitUntil("The next session never began") {
+      controller.sessionStateForTesting == .recording(.latched)
+    }
+    #expect(starts.withLock { $0 } == 2)
+    #expect(recorder.insertedTexts.isEmpty)
+    #expect(recorder.messages.isEmpty)
+    controller.stop()
+  }
+
   /// stop() during an in-flight finish must wait for the finish before
   /// shutting the speech service down: shutting down beside it made a
   /// scheduler race decide whether the last words were inserted or dropped.

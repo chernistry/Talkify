@@ -35,8 +35,12 @@ final class DirectDictationController {
   private var permissionTask: Task<Void, Never>?
   private var permissionWatchTask: Task<Void, Never>?
   private var sessionStartTask: Task<Void, Never>?
+  private var sessionCancelTask: Task<Void, Never>?
+  private var shutdownTask: Task<Void, Never>?
   /// Capture and recognition callbacks can reach the main actor after their session ended.
   private var recognitionID: UUID?
+  /// A capture interruption can wait for the recognizer to finish starting.
+  private var captureInterruptionMessage: String?
   /// The finish in flight, carrying the session's last words to insertion.
   /// Tracked so teardown can wait for it instead of racing it.
   private var finishTask: Task<Void, Never>?
@@ -218,6 +222,8 @@ final class DirectDictationController {
   /// the primary language. The second warms behind it and never throws: a
   /// model that still needs downloading must not delay the primary key.
   private func prepareLanguages(request: Int) async throws {
+    await shutdownTask?.value
+    try Task.checkCancellation()
     let primary = try await dependencies.resolveLocale(
       settings.recognitionLocaleIdentifier
     )
@@ -324,13 +330,17 @@ final class DirectDictationController {
     noSpeechTask?.cancel()
     permissionTask?.cancel()
     permissionWatchTask?.cancel()
-    sessionStartTask?.cancel()
-    recognitionID = nil
-    // The finish is deliberately not cancelled: it holds the user's last
-    // words, and termination has already given it its window through
-    // waitForFinish.
+    let pendingStart = sessionStartTask
+    pendingStart?.cancel()
     keyEventMonitor?.stop()
     isPrepared = false
+    guard shutdownTask == nil else { return }
+
+    // Let a finish keep its destination, settings, and window for delivery.
+    if machine.isSessionActive, machine.state != .finishing {
+      dependencies.hideHUD()
+      send(.sessionEnded)
+    }
 
     // A finish still in flight holds the user's last words. Shutting the
     // speech service down beside it would cancel the very session the finish
@@ -340,12 +350,17 @@ final class DirectDictationController {
     //
     // Bounded, because stop() is not only called on the way out: a wedged
     // insertion must not keep the speech service alive forever.
-    Task { [dependencies, finishTask] in
+    shutdownTask = Task { [dependencies, finishTask] in
       if let finishTask {
         await awaitValue(of: finishTask, orGiveUpAfter: Self.finishGrace)
       }
+      // An attaching recognizer may complete despite cancellation. Shut down
+      // after it returns, before another session can prepare the same service.
+      await pendingStart?.value
+      await sessionCancelTask?.value
       await dependencies.shutDownRecognition()
       await translation.shutDown()
+      shutdownTask = nil
     }
   }
 
@@ -470,9 +485,14 @@ final class DirectDictationController {
     }
   }
 
-  private func send(_ action: DictationSessionMachine.Action) {
+  private func send(
+    _ action: DictationSessionMachine.Action, failureMessage: String? = nil
+  ) {
     let wasActive = machine.isSessionActive
-    perform(machine.reduce(action))
+    let effects = machine.reduce(action)
+    for effect in effects {
+      perform(effect, failureMessage: failureMessage)
+    }
     // A session keeps the key that started it even after Settings turns that
     // language off, so ending one is when the binding has to be given back.
     // Nothing else reapplies them, and a stale slot either swallows its key or
@@ -524,34 +544,16 @@ final class DirectDictationController {
     return sessionShapingChoice?.name ?? "None"
   }
 
-  private func perform(
-    _ effects: [DictationSessionMachine.Effect],
-    interruptionMessage: String? = nil
-  ) {
-    for effect in effects {
-      perform(effect, interruptionMessage: interruptionMessage)
-    }
-  }
-
-  private func perform(
-    _ effect: DictationSessionMachine.Effect,
-    interruptionMessage: String? = nil
-  ) {
+  private func perform(_ effect: DictationSessionMachine.Effect, failureMessage: String?) {
     switch effect {
     case .checkAndBegin:
       checkAndBegin()
     case .beginRecognition:
       beginRecognition()
     case let .finishRecognition(speakingDuration):
-      finishRecognition(
-        speakingDuration: speakingDuration, interruptionMessage: interruptionMessage
-      )
+      finishRecognition(speakingDuration: speakingDuration)
     case .cancelRecognition:
-      Task { [weak self] in
-        guard let self else { return }
-        await dependencies.cancelRecognition()
-        send(.sessionEnded)
-      }
+      cancelRecognition(message: failureMessage)
     case .cancelStartTask:
       sessionStartTask?.cancel()
     case let .setEscapeCapture(enabled):
@@ -597,6 +599,7 @@ final class DirectDictationController {
         activity.release()
         focusedTarget = nil
         recognitionID = nil
+        captureInterruptionMessage = nil
         sessionStartTask = nil
         currentSessionSettings = nil
       }
@@ -618,7 +621,7 @@ final class DirectDictationController {
     // effects and nothing downstream would.
     activity.hold()
 
-    guard isPrepared else {
+    guard isPrepared, shutdownTask == nil else {
       dependencies.showMessage(preparationFailureMessage ?? "Preparing speech…", nil)
       activity.release()
       send(.beginRejected)
@@ -662,7 +665,7 @@ final class DirectDictationController {
   private func beginRecognition() {
     guard let locale = locale(for: activeSlot) else {
       AppLog.session.error("no locale resolved for the trigger; refusing to begin")
-      fail(message: "Preparing speech…")
+      send(.recognitionFailed(wasCancelled: false), failureMessage: "Preparing speech…")
       return
     }
     AppLog.session.info(
@@ -672,8 +675,9 @@ final class DirectDictationController {
     let id = UUID()
     recognitionID = id
     sessionStartTask = Task { [weak self] in
-      guard let self else { return }
+      guard let self, recognitionID == id else { return }
       do {
+        try Task.checkCancellation()
         try await dependencies.startRecognition(
           locale,
           { [weak self] update in
@@ -685,33 +689,38 @@ final class DirectDictationController {
           { [weak self] message in
             Task { @MainActor [weak self] in
               guard let self, recognitionID == id else { return }
-              fail(message: message, action: .captureInterrupted(now: .now))
+              captureInterrupted(message: message)
             }
           },
           { [weak self] level in
             Task { @MainActor [weak self] in
-              guard let self, recognitionID == id else { return }
+              guard let self, recognitionID == id, machine.state != .cancelling else { return }
               dependencies.showAudioLevel(level)
             }
           }
         )
         guard recognitionID == id else { return }
-        guard !Task.isCancelled else {
-          await dependencies.cancelRecognition()
-          send(.sessionEnded)
-          return
-        }
         sessionStartTask = nil
         send(.recognitionStarted(now: .now))
       } catch {
         guard recognitionID == id else { return }
         sessionStartTask = nil
-        if Task.isCancelled {
-          send(.recognitionFailed(wasCancelled: true))
-        } else {
-          fail(message: error.localizedDescription)
-        }
+        send(
+          .recognitionFailed(wasCancelled: Task.isCancelled),
+          failureMessage: captureInterruptionMessage ?? error.localizedDescription
+        )
       }
+    }
+  }
+
+  private func captureInterrupted(message: String) {
+    guard captureInterruptionMessage == nil else { return }
+    switch machine.state {
+    case .starting, .recording:
+      captureInterruptionMessage = message
+      send(.captureInterrupted(now: .now), failureMessage: message)
+    case .idle, .finishing, .cancelling:
+      break
     }
   }
 
@@ -775,13 +784,12 @@ final class DirectDictationController {
   /// Finishes recognition and routes the insertion outcome to its terminal UI.
   ///
   /// - Parameter speakingDuration: The completed session's measured speech time.
-  private func finishRecognition(
-    speakingDuration: TimeInterval, interruptionMessage: String?
-  ) {
+  private func finishRecognition(speakingDuration: TimeInterval) {
     // The cycled pick at the moment the session ended is what shapes, not
     // the snapshot's stored selection. Read before the task so the next
     // session's seeding cannot race the finish still in flight.
     let chosenPrompt = sessionShapingChoice
+    let interruptionMessage = captureInterruptionMessage
     finishTask = Task { [weak self] in
       guard let self else { return }
       defer { finishTask = nil }
@@ -876,37 +884,32 @@ final class DirectDictationController {
         AppLog.delivery.error(
           "session failed: \(error.localizedDescription, privacy: .public)"
         )
-        fail(message: interruptionMessage ?? error.localizedDescription)
+        send(
+          .recognitionFailed(wasCancelled: false),
+          failureMessage: interruptionMessage ?? error.localizedDescription
+        )
       }
       finishTask = nil
     }
   }
 
-  /// A failure path always ends with the message shown after the reset —
-  /// the machine handles the transition, the controller the message.
-  private func fail(
-    message: String,
-    action: DictationSessionMachine.Action = .recognitionFailed(wasCancelled: false)
-  ) {
-    let effects = machine.reduce(action)
-    // The reduce above bypasses send(), so the capture rule re-derives here:
-    // a failure must not leave the arrows swallowed.
-    updateShapingCycleCapture()
-    guard !effects.isEmpty else { return }
+  private func cancelRecognition(message: String?) {
+    let id = recognitionID
+    let pendingStart = sessionStartTask
+    pendingStart?.cancel()
 
-    if effects.contains(.cancelRecognition) {
-      // Active failure: cancel recognition, reset, then show why.
-      for effect in effects where effect != .cancelRecognition {
-        perform(effect)
-      }
-      Task { [weak self] in
-        guard let self else { return }
-        await dependencies.cancelRecognition()
-        send(.sessionEnded)
+    sessionCancelTask = Task { [weak self] in
+      guard let self else { return }
+      await dependencies.cancelRecognition()
+      // A cancelled start may still be inside the recognizer. Let it
+      // unwind before the next session can use the same service.
+      await pendingStart?.value
+      sessionCancelTask = nil
+      guard recognitionID == id else { return }
+      send(.sessionEnded)
+      if let message, machine.state == .idle {
         dependencies.showMessage(message, nil)
       }
-    } else {
-      perform(effects, interruptionMessage: message)
     }
   }
 

@@ -114,6 +114,9 @@ struct DictationSessionMachine {
       switch state {
       case .recording where hasSpeech:
         return finish(now: now)
+      case .starting where hasSpeech:
+        finishWhenStarted = true
+        return []
       case .starting, .recording:
         return recognitionFailed(wasCancelled: false)
       case .idle, .finishing, .cancelling:
@@ -126,7 +129,7 @@ struct DictationSessionMachine {
     case .speechHeard:
       // Speech without text: the no-speech timeout no longer applies, and
       // there is no draft to show.
-      guard isSessionActive, !hasSpeech else { return [] }
+      guard isSessionActive, state != .cancelling, !hasSpeech else { return [] }
       hasSpeech = true
       return [.stopNoSpeechTimer]
     case .noSpeechTimedOut:
@@ -206,6 +209,7 @@ struct DictationSessionMachine {
     if cancelWhenStarted {
       // Escape landed while the recognizer was still spinning up; the
       // session is already .cancelling and the HUD already hidden.
+      cancelWhenStarted = false
       return [.cancelRecognition]
     }
 
@@ -224,10 +228,11 @@ struct DictationSessionMachine {
   }
 
   private mutating func recognitionFailed(wasCancelled: Bool) -> [Effect] {
+    // Once cancellation is running, its completion owns the reset.
+    guard isSessionActive, state != .cancelling || cancelWhenStarted else { return [] }
     if wasCancelled || cancelWhenStarted {
       return reset()
     }
-    guard isSessionActive else { return [] }
     state = .cancelling
     return [
       .stopNoSpeechTimer,
@@ -237,7 +242,7 @@ struct DictationSessionMachine {
   }
 
   private mutating func updateReceived(hasVisibleText: Bool) -> [Effect] {
-    guard isSessionActive else { return [] }
+    guard isSessionActive, state != .cancelling else { return [] }
 
     var effects: [Effect] = []
     if hasVisibleText {

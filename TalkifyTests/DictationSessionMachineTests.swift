@@ -243,6 +243,47 @@ struct DictationSessionMachineTests {
     #expect(cancelling.state == .cancelling)
   }
 
+  @Test(arguments: [false, true])
+  func captureInterruptionWithSpeechWaitsForStart(wordless: Bool) {
+    var machine = Machine()
+    _ = machine.reduce(.menuToggled(now: t0))
+    _ = machine.reduce(.beginApproved)
+    _ = machine.reduce(wordless ? .speechHeard : .updateReceived(hasVisibleText: true))
+
+    #expect(machine.reduce(.captureInterrupted(now: t0)).isEmpty)
+    #expect(machine.state == .starting(.latched))
+    let effects = machine.reduce(.recognitionStarted(now: t0))
+    #expect(effects.contains(.finishRecognition(speakingDuration: 0)))
+    #expect(machine.state == .finishing)
+  }
+
+  @Test func aStartupErrorCannotEndAnActiveCancellation() {
+    var machine = Machine()
+    _ = machine.reduce(.menuToggled(now: t0))
+    _ = machine.reduce(.beginApproved)
+    #expect(machine.reduce(.captureInterrupted(now: t0)).contains(.cancelRecognition))
+
+    #expect(machine.reduce(.recognitionFailed(wasCancelled: false)).isEmpty)
+    #expect(machine.reduce(.recognitionFailed(wasCancelled: true)).isEmpty)
+    #expect(machine.reduce(.recognitionStarted(now: t0)).isEmpty)
+    #expect(machine.state == .cancelling)
+    _ = machine.reduce(.sessionEnded)
+    #expect(machine.state == .idle)
+  }
+
+  @Test func escapeDiscardsSpeechFromAnInterruptedStart() {
+    var machine = Machine()
+    _ = machine.reduce(.menuToggled(now: t0))
+    _ = machine.reduce(.beginApproved)
+    _ = machine.reduce(.updateReceived(hasVisibleText: true))
+    _ = machine.reduce(.captureInterrupted(now: t0))
+
+    #expect(machine.reduce(.escapePressed).contains(.cancelStartTask))
+    #expect(machine.reduce(.updateReceived(hasVisibleText: true)).isEmpty)
+    #expect(machine.reduce(.recognitionStarted(now: t0)) == [.cancelRecognition])
+    #expect(machine.state == .cancelling)
+  }
+
   @Test func sessionEndedResetsEverything() {
     var machine = recordingMachine()
     _ = machine.reduce(.updateReceived(hasVisibleText: true))
